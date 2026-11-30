@@ -1,9 +1,10 @@
 use crate::{
-    AppState, AppMessage,
+    AppMessage, AppState,
+    exchange::ExchangeError,
     middleware::auth::AuthUser,
     types::user::{
-        AssetDepositInput, BalanceResponse, Cliams, DepositResponse, OnRampInput, SignInResponse,
-        SignupInputs, SignupResponse, User,
+        AssetBalance, AssetDepositInput, BalanceResponse, Cliams, DepositResponse, OnRampInput,
+        SignInResponse, SignupInputs, SignupResponse, User,
     },
 };
 use actix_web::{
@@ -12,10 +13,7 @@ use actix_web::{
 };
 use futures::channel::oneshot;
 use jsonwebtoken::{EncodingKey, Header, encode};
-use std::{
-    collections::HashMap,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[post("/signup")]
@@ -30,9 +28,6 @@ pub async fn sign_up(body: Json<SignupInputs>, app_data: web::Data<AppState>) ->
             // should ideally be hased
             password: body.password.clone(),
         });
-        let _ = app_data
-            .balances_tx
-            .send(AppMessage::OnrampUsd(new_id, 0));
         HttpResponse::Ok().json(SignupResponse {
             message: String::from("User created!"),
         })
@@ -81,24 +76,19 @@ pub async fn sign_in(body: Json<SignupInputs>, app_data: web::Data<AppState>) ->
 
 #[get("/balance")]
 pub async fn balance(app_data: web::Data<AppState>, user: AuthUser) -> impl Responder {
-    let user_id = user.0;
+    let (tx, rx) = oneshot::channel::<BalanceResponse>();
+    if app_data
+        .tx
+        .send(AppMessage::GetBalances(user.0, tx))
+        .is_err()
+    {
+        return HttpResponse::InternalServerError().finish();
+    }
 
-    let (usd_tx, usd_rx) = oneshot::channel::<u32>();
-    let _ = app_data
-        .balances_tx
-        .send(AppMessage::GetUsdBalance(user_id, usd_tx));
-    let usd_balance = usd_rx.await.unwrap();
-
-    let (stock_tx, stock_rx) = oneshot::channel::<HashMap<String, u32>>();
-    let _ = app_data
-        .balances_tx
-        .send(AppMessage::GetStockBalances(user_id, stock_tx));
-    let stock_balance = stock_rx.await.unwrap();
-
-    HttpResponse::Ok().json(BalanceResponse {
-        usd_balance,
-        stock_balance,
-    })
+    match rx.await {
+        Ok(balances) => HttpResponse::Ok().json(balances),
+        Err(_) => HttpResponse::InternalServerError().finish(),
+    }
 }
 
 #[post("/onramp")]
@@ -107,21 +97,28 @@ pub async fn onramp(
     user: AuthUser,
     app_data: web::Data<AppState>,
 ) -> impl Responder {
-    let res = app_data
-        .balances_tx
-        .send(AppMessage::OnrampUsd(user.0, body.amount));
-
-    match res {
-        Ok(_) => {
-            HttpResponse::Ok();
-        }
-        Err(err) => {
-            println!("{}", err);
-            HttpResponse::BadRequest();
-        }
+    let (tx, rx) = oneshot::channel::<Result<AssetBalance, ExchangeError>>();
+    if app_data
+        .tx
+        .send(AppMessage::OnrampUsd(user.0, body.amount, tx))
+        .is_err()
+    {
+        return HttpResponse::InternalServerError().json(DepositResponse {
+            message: String::from("onramp failed."),
+        });
     }
 
-    HttpResponse::Ok()
+    match rx.await {
+        Ok(Ok(_)) => HttpResponse::Ok().json(DepositResponse {
+            message: String::from("Onramp Successful"),
+        }),
+        Ok(Err(err)) => HttpResponse::BadRequest().json(DepositResponse {
+            message: err.to_string(),
+        }),
+        Err(_) => HttpResponse::InternalServerError().json(DepositResponse {
+            message: String::from("onramp failed."),
+        }),
+    }
 }
 
 #[post("/deposit/{symbol}")]
@@ -131,19 +128,31 @@ pub async fn deposit(
     user: AuthUser,
     symbol: web::Path<String>,
 ) -> impl Responder {
-    let res = app_state
-        .balances_tx
-        .send(AppMessage::DepositStock(user.0, symbol.to_string(), body.qty));
+    let (tx, rx) = oneshot::channel::<Result<AssetBalance, ExchangeError>>();
+    if app_state
+        .tx
+        .send(AppMessage::DepositStock(
+            user.0,
+            symbol.into_inner(),
+            body.qty,
+            tx,
+        ))
+        .is_err()
+    {
+        return HttpResponse::InternalServerError().json(DepositResponse {
+            message: String::from("depsit failed."),
+        });
+    }
 
-    match res {
-        Ok(_) => HttpResponse::Ok().json(DepositResponse {
+    match rx.await {
+        Ok(Ok(_)) => HttpResponse::Ok().json(DepositResponse {
             message: String::from("Deposit Successful"),
         }),
-        Err(err) => {
-            println!("error while depositing: {}", err);
-            HttpResponse::InternalServerError().json(DepositResponse {
-                message: String::from("depsit failed."),
-            })
-        }
+        Ok(Err(err)) => HttpResponse::BadRequest().json(DepositResponse {
+            message: err.to_string(),
+        }),
+        Err(_) => HttpResponse::InternalServerError().json(DepositResponse {
+            message: String::from("depsit failed."),
+        }),
     }
 }

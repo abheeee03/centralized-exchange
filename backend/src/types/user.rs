@@ -32,15 +32,21 @@ pub struct Cliams {
     pub exp: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssetBalance {
+    pub available: u64,
+    pub locked: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct BalanceResponse {
-    pub usd_balance: u32,
-    pub stock_balance: HashMap<String, u32>
+    pub usd: AssetBalance,
+    pub stocks: HashMap<String, AssetBalance>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct OnRampInput {
-    pub amount: u32
+    pub amount: u64
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,7 +56,7 @@ pub struct AuthErrorRepsonse {
 
 #[derive(Serialize, Deserialize)]
 pub struct AssetDepositInput {
-    pub qty: u32
+    pub qty: u64
 }
 
 #[derive(Serialize, Deserialize)]
