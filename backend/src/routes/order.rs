@@ -7,7 +7,7 @@ use futures::channel::oneshot;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{AppMessage, AppState, middleware::auth::AuthUser};
+use crate::{AppMessage, AppState, exchange::ExchangeError, middleware::auth::AuthUser};
 
 #[derive(Serialize, Deserialize)]
 struct CreateOrderBody {
@@ -25,15 +25,22 @@ struct CreateOrderHttpResponse {
 pub async fn create_order(body: Json<CreateOrderBody>, app_data: web::Data<AppState>, user: AuthUser) -> impl Responder {
     let user_id = user.0;
 
-    let (tx, rx) = oneshot::channel::<CreateOrderReponse>();
-    let _ = app_data
+    let (tx, rx) = oneshot::channel::<Result<CreateOrderReponse, ExchangeError>>();
+    if app_data
         .tx
-        .send(AppMessage::CreateOrder(user_id, body.side, body.price, body.qty, tx));
-    let res = rx.await.unwrap();
+        .send(AppMessage::CreateOrder(user_id, body.side, body.price, body.qty, tx))
+        .is_err()
+    {
+        return HttpResponse::InternalServerError().finish();
+    }
 
-    HttpResponse::Ok().json(CreateOrderHttpResponse {
-        data: res
-    })
+    match rx.await {
+        Ok(Ok(res)) => HttpResponse::Ok().json(CreateOrderHttpResponse { data: res }),
+        Ok(Err(err)) => HttpResponse::BadRequest().json(serde_json::json!({
+            "message": err.to_string()
+        })),
+        Err(_) => HttpResponse::InternalServerError().finish(),
+    }
 }
 
 #[derive(Deserialize)]
