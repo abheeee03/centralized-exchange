@@ -3,7 +3,7 @@ use actix_web::{
     web::{self},
 };
 use engine::orderbook::{CancelledOrder, CreateOrderReponse, Depth, OpenOrder, OrderType};
-use exchange::{ExchangeError, ExchangeState};
+use exchange::{DEFAULT_SYMBOL, ExchangeError, ExchangeState};
 use futures::channel::oneshot;
 use routes::{
     order,
@@ -35,14 +35,20 @@ pub enum AppMessage {
     GetBalances(Uuid, oneshot::Sender<BalanceResponse>),
     CreateOrder(
         Uuid,
+        String,
         OrderType,
         u32,
         u32,
         oneshot::Sender<Result<CreateOrderReponse, ExchangeError>>,
     ),
-    CancelOrder(Uuid, Uuid, oneshot::Sender<Option<CancelledOrder>>),
-    GetDepth(oneshot::Sender<Depth>),
-    GetOpenOrders(Uuid, oneshot::Sender<Vec<OpenOrder>>),
+    CancelOrder(
+        Uuid,
+        Option<String>,
+        Uuid,
+        oneshot::Sender<Option<CancelledOrder>>,
+    ),
+    GetDepth(String, oneshot::Sender<Depth>),
+    GetOpenOrders(Uuid, Option<String>, oneshot::Sender<Vec<OpenOrder>>),
 }
 
 pub struct AppState {
@@ -54,7 +60,7 @@ pub fn spawn_exchange_worker() -> Sender<AppMessage> {
     let (tx, rx) = mpsc::channel();
 
     spawn(move || {
-        let mut state = ExchangeState::new("SOL");
+        let mut state = ExchangeState::new(DEFAULT_SYMBOL);
 
         while let Ok(message) = rx.recv() {
             match message {
@@ -67,17 +73,17 @@ pub fn spawn_exchange_worker() -> Sender<AppMessage> {
                 AppMessage::GetBalances(user_id, tx) => {
                     let _ = tx.send(state.get_balances(user_id));
                 }
-                AppMessage::CreateOrder(user_id, order_type, price, qty, tx) => {
-                    let _ = tx.send(state.create_order(user_id, order_type, price, qty));
+                AppMessage::CreateOrder(user_id, symbol, order_type, price, qty, tx) => {
+                    let _ = tx.send(state.create_order(user_id, symbol, order_type, price, qty));
                 }
-                AppMessage::CancelOrder(user_id, order_id, tx) => {
-                    let _ = tx.send(state.cancel_order(user_id, order_id));
+                AppMessage::CancelOrder(user_id, symbol, order_id, tx) => {
+                    let _ = tx.send(state.cancel_order(user_id, symbol.as_deref(), order_id));
                 }
-                AppMessage::GetDepth(tx) => {
-                    let _ = tx.send(state.depth());
+                AppMessage::GetDepth(symbol, tx) => {
+                    let _ = tx.send(state.depth(&symbol));
                 }
-                AppMessage::GetOpenOrders(user_id, tx) => {
-                    let _ = tx.send(state.open_orders(user_id));
+                AppMessage::GetOpenOrders(user_id, symbol, tx) => {
+                    let _ = tx.send(state.open_orders(user_id, symbol.as_deref()));
                 }
             }
         }
@@ -102,7 +108,9 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .service(order::create_order)
         .service(order::cancel_order)
         .service(order::depth)
-        .service(order::open_orders);
+        .service(order::depth_by_symbol)
+        .service(order::open_orders)
+        .service(order::open_orders_by_symbol);
 }
 
 #[actix_web::main]
@@ -282,7 +290,9 @@ mod tests {
         let mut ex = ExchangeState::new("SOL");
         let buyer = Uuid::new_v4();
         ex.onramp_usd(buyer, 10_000_000_000).unwrap();
-        let res = ex.create_order(buyer, OrderType::Bid, 100_000, 100_000).unwrap();
+        let res = ex
+            .create_order(buyer, "SOL".into(), OrderType::Bid, 100_000, 100_000)
+            .unwrap();
         assert_eq!(res.remaining_qty, 100_000);
         assert_eq!(
             ex.get_balances(buyer).usd,
@@ -291,5 +301,82 @@ mod tests {
                 locked: 10_000_000_000
             }
         );
+    }
+
+    #[actix_web::test]
+    async fn multi_market_orders_depth_and_open_orders_via_http() {
+        let app_data = new_app_state();
+        let app = test::init_service(
+            App::new()
+                .app_data(app_data)
+                .configure(configure_routes),
+        )
+        .await;
+
+        let token = sign_up_and_in!(app, "multi@example.com");
+
+        let req = test::TestRequest::post()
+            .uri("/deposit/BTC")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .set_json(json!({ "qty": 3 }))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::OK);
+
+        let req = test::TestRequest::post()
+            .uri("/onramp")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .set_json(json!({ "amount": 500 }))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::OK);
+
+        // Place BTC Ask and SOL Bid
+        let req = test::TestRequest::post()
+            .uri("/order")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .set_json(json!({ "symbol": "BTC", "side": "Ask", "price": 50000, "qty": 2 }))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::OK);
+
+        let req = test::TestRequest::post()
+            .uri("/order")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .set_json(json!({ "side": "Bid", "price": 100, "qty": 4 }))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::OK);
+
+        // Check /depth/BTC vs default /depth (SOL)
+        let req = test::TestRequest::get()
+            .uri("/depth/BTC")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .to_request();
+        let btc_depth: Depth = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(btc_depth.symbol, "BTC");
+        assert_eq!(btc_depth.asks.len(), 1);
+        assert_eq!(btc_depth.asks[0].qty, 2);
+
+        let req = test::TestRequest::get()
+            .uri("/depth")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .to_request();
+        let sol_depth: Depth = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(sol_depth.symbol, "SOL");
+        assert_eq!(sol_depth.bids.len(), 1);
+        assert_eq!(sol_depth.bids[0].qty, 4);
+
+        // /orders returns both markets; /orders/BTC returns only BTC
+        let req = test::TestRequest::get()
+            .uri("/orders")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .to_request();
+        let all_orders: Vec<OpenOrder> = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(all_orders.len(), 2);
+
+        let req = test::TestRequest::get()
+            .uri("/orders/BTC")
+            .insert_header(("Authorization", format!("Bearer {}", token)))
+            .to_request();
+        let btc_orders: Vec<OpenOrder> = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(btc_orders.len(), 1);
+        assert_eq!(btc_orders[0].symbol, "BTC");
     }
 }
