@@ -23,7 +23,7 @@ pub mod exchange;
 pub mod middleware;
 pub mod routes;
 pub mod types;
-
+pub mod db;
 pub enum AppMessage {
     OnrampUsd(Uuid, u64, oneshot::Sender<Result<AssetBalance, ExchangeError>>),
     DepositStock(
