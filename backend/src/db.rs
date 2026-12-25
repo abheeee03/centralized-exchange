@@ -4,10 +4,18 @@ use uuid::Uuid;
 
 pub async fn init_db() -> PgPool {
     let db_url = std::env::var("DATABASE_URL").expect("PLS SET DB URL");
-    PgPoolOptions::new()
+    
+    let pool = PgPoolOptions::new()
         .max_connections(10)
         .connect(&db_url)
-        .await.expect("failed to connect to database")
+        .await.expect("failed to connect to database");
+
+    // run migrations    
+    sqlx::migrate!("./migrations")
+    .run(&pool)
+    .await.expect("migration error");
+
+    pool
 }
 
 #[derive(Serialize, Deserialize, FromRow)]

@@ -4,12 +4,16 @@ use crate::{
     middleware::auth::AuthUser,
     types::user::{
         AssetBalance, AssetDepositInput, BalanceResponse, Cliams, DepositResponse, OnRampInput,
-        SignInResponse, SignupInputs, SignupResponse, User,
+        SignInResponse, SignupInputs, SignupResponse,
     },
 };
 use actix_web::{
     HttpResponse, Responder, get, post,
     web::{self, Json},
+};
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use futures::channel::oneshot;
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -18,59 +22,96 @@ use uuid::Uuid;
 
 #[post("/signup")]
 pub async fn sign_up(body: Json<SignupInputs>, app_data: web::Data<AppState>) -> impl Responder {
-    let mut users_data = app_data.users.lock().unwrap();
-    let found_user = users_data.iter().find(|u| u.email == body.email);
-    if found_user.is_none() {
-        let new_id = Uuid::new_v4();
-        users_data.push(User {
-            id: new_id,
-            email: body.email.clone(),
-            // should ideally be hased
-            password: body.password.clone(),
-        });
-        HttpResponse::Ok().json(SignupResponse {
+    let db = &app_data.db;
+    let new_id = Uuid::new_v4();
+
+    let password_hash = match Argon2::default().hash_password(body.password.as_bytes()) {
+        Ok(hash) => hash.to_string(),
+        Err(_) => {
+            return HttpResponse::InternalServerError().json(SignupResponse {
+                message: String::from("Failed to create user"),
+            });
+        }
+    };
+
+    let query_res = sqlx::query("INSERT INTO users (id, email, password) VALUES ($1, $2, $3)")
+        .bind(new_id)
+        .bind(&body.email)
+        .bind(&password_hash)
+        .execute(db)
+        .await;
+
+    match query_res {
+        Ok(_) => HttpResponse::Ok().json(SignupResponse {
             message: String::from("User created!"),
-        })
-    } else {
-        HttpResponse::Conflict().json(SignupResponse {
-            message: String::from("User Already Exists"),
-        })
+        }),
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            HttpResponse::Conflict().json(SignupResponse {
+                message: String::from("User Already Exists"),
+            })
+        }
+        Err(_) => HttpResponse::InternalServerError().json(SignupResponse {
+            message: String::from("Failed to create user"),
+        }),
     }
 }
 
 #[post("/signin")]
 pub async fn sign_in(body: Json<SignupInputs>, app_data: web::Data<AppState>) -> impl Responder {
-    let data = app_data.users.lock().unwrap();
+    let query_res = sqlx::query_as::<_, crate::db::User>(
+        "SELECT id, email, password FROM users WHERE email = $1 LIMIT 1",
+    )
+    .bind(&body.email)
+    .fetch_optional(&app_data.db)
+    .await;
 
-    let Some(user) = data.iter().find(|u| u.email == body.email) else {
-        return HttpResponse::NotFound().json(SignInResponse {
-            token: Option::None,
-            message: String::from("User not found"),
-        });
-    };
+    match query_res {
+        Ok(user) => match user {
+            Some(u) => {
+                let password_valid = PasswordHash::new(&u.password).ok().is_some_and(|parsed| {
+                    Argon2::default()
+                        .verify_password(body.password.as_bytes(), &parsed)
+                        .is_ok()
+                });
+                if !password_valid {
+                    return HttpResponse::Unauthorized().json(SignInResponse {
+                        token: None,
+                        message: String::from("invalid creds"),
+                    });
+                }
 
-    if user.password == body.password {
-        let exp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 60 * 60 * 24;
-        let claims = Cliams { sub: user.id, exp };
-        let token = encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret("secret".as_ref()),
-        )
-        .unwrap();
-        return HttpResponse::Ok().json(SignInResponse {
-            message: String::from("Ok"),
-            token: Some(token),
-        });
-    } else {
-        return HttpResponse::Unauthorized().json(SignInResponse {
-            message: String::from("Invalid Creds"),
-            token: Option::None,
-        });
+                let exp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 60 * 60 * 24;
+                let claims = Cliams { sub: u.id, exp };
+                let token = encode(
+                    &Header::default(),
+                    &claims,
+                    &EncodingKey::from_secret("secret".as_ref()),
+                )
+                .unwrap();
+
+                return HttpResponse::Ok().json(SignInResponse {
+                    token: Some(token),
+                    message: String::from("Signin Sucessfull")
+                })
+                
+            }
+            None => {
+                return HttpResponse::NotFound().json(SignInResponse {
+                    token: None,
+                    message: String::from("user not found"),
+                });
+            }
+        },
+        Err(_) => {
+            return HttpResponse::InternalServerError().json(SignInResponse {
+                token: None,
+                message: String::from("something went wrong"),
+            });
+        }
     }
 }
 
