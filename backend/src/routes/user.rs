@@ -120,7 +120,7 @@ pub async fn balance(app_data: web::Data<AppState>, user: AuthUser) -> impl Resp
     let (tx, rx) = oneshot::channel::<BalanceResponse>();
     if app_data
         .tx
-        .send(AppMessage::GetBalances(user.0, tx))
+        .unbounded_send(AppMessage::GetBalances(user.0, tx))
         .is_err()
     {
         return HttpResponse::InternalServerError().finish();
@@ -141,7 +141,7 @@ pub async fn onramp(
     let (tx, rx) = oneshot::channel::<Result<AssetBalance, ExchangeError>>();
     if app_data
         .tx
-        .send(AppMessage::OnrampUsd(user.0, body.amount, tx))
+        .unbounded_send(AppMessage::OnrampUsd(user.0, body.amount, tx))
         .is_err()
     {
         return HttpResponse::InternalServerError().json(DepositResponse {
@@ -172,7 +172,7 @@ pub async fn deposit(
     let (tx, rx) = oneshot::channel::<Result<AssetBalance, ExchangeError>>();
     if app_state
         .tx
-        .send(AppMessage::DepositStock(
+        .unbounded_send(AppMessage::DepositStock(
             user.0,
             symbol.into_inner(),
             body.qty,

@@ -45,6 +45,18 @@ impl ExchangeState {
         }
     }
 
+    pub fn load_balance(&mut self, user_id: Uuid, asset: String, available: u64, locked: u64) {
+        let balance = AssetBalance { available, locked };
+        if asset == "USD" {
+            self.usd_balances.insert(user_id, balance);
+        } else {
+            self.stock_balances
+                .entry(user_id)
+                .or_default()
+                .insert(asset, balance);
+        }
+    }
+
     pub fn onramp_usd(&mut self, user_id: Uuid, amount: u64) -> Result<AssetBalance, ExchangeError> {
         let entry = self.usd_balances.entry(user_id).or_default();
         let next = entry
@@ -79,6 +91,26 @@ impl ExchangeState {
             .ok_or_else(|| ExchangeError::BalanceOverflow("Stock balance overflow".into()))?;
         entry.available = next;
         Ok(*entry)
+    }
+
+    pub fn restore_order(&mut self, symbol: String, side: OrderType, order: Order) {
+        let book = self
+            .orderbooks
+            .entry(symbol.clone())
+            .or_insert_with(|| Orderbook::new(symbol));
+        book.restore_order(order, side);
+    }
+
+    pub fn get_asset_balance(&self, user_id: Uuid, asset: &str) -> AssetBalance {
+        if asset == "USD" {
+            self.usd_balances.get(&user_id).copied().unwrap_or_default()
+        } else {
+            self.stock_balances
+                .get(&user_id)
+                .and_then(|stocks| stocks.get(asset))
+                .copied()
+                .unwrap_or_default()
+        }
     }
 
     pub fn get_balances(&self, user_id: Uuid) -> BalanceResponse {

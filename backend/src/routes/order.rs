@@ -41,7 +41,7 @@ pub async fn create_order(
     let (tx, rx) = oneshot::channel::<Result<CreateOrderReponse, ExchangeError>>();
     if app_data
         .tx
-        .send(AppMessage::CreateOrder(
+        .unbounded_send(AppMessage::CreateOrder(
             user.0,
             body.symbol,
             body.side,
@@ -84,7 +84,7 @@ pub async fn cancel_order(
     let (tx, rx) = oneshot::channel::<Option<CancelledOrder>>();
     if app_data
         .tx
-        .send(AppMessage::CancelOrder(
+        .unbounded_send(AppMessage::CancelOrder(
             user.0,
             body.symbol,
             body.order_id,
@@ -111,7 +111,7 @@ pub struct SymbolQuery {
 
 async fn fetch_depth(app_data: &web::Data<AppState>, symbol: String) -> HttpResponse {
     let (tx, rx) = oneshot::channel::<Depth>();
-    if app_data.tx.send(AppMessage::GetDepth(symbol, tx)).is_err() {
+    if app_data.tx.unbounded_send(AppMessage::GetDepth(symbol, tx)).is_err() {
         return HttpResponse::InternalServerError().finish();
     }
     match rx.await {
@@ -150,7 +150,7 @@ async fn fetch_open_orders(
     let (tx, rx) = oneshot::channel::<Vec<OpenOrder>>();
     if app_data
         .tx
-        .send(AppMessage::GetOpenOrders(user_id, symbol, tx))
+        .unbounded_send(AppMessage::GetOpenOrders(user_id, symbol, tx))
         .is_err()
     {
         return HttpResponse::InternalServerError().finish();

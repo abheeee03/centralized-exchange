@@ -35,6 +35,7 @@ impl fmt::Display for OrderbookError {
 pub struct Match {
     pub taker: Uuid,
     pub maker: Uuid,
+    pub maker_order_id: Uuid,
     pub price: u32,
     pub qty: u32,
 }
@@ -176,6 +177,7 @@ impl Orderbook {
                     matches.push(Match {
                         taker: order.user_id,
                         maker: maker_order.user_id,
+                        maker_order_id: maker_order.order_id,
                         price: best_price,
                         qty: match_qty,
                     });
@@ -252,6 +254,26 @@ impl Orderbook {
             OrderType::Bid => &mut self.bids,
             OrderType::Ask => &mut self.asks,
         }
+    }
+
+    pub fn restore_order(&mut self, order: Order, side: OrderType) {
+        let remaining = order.qty.saturating_sub(order.filled_qty);
+        if remaining == 0 {
+            return;
+        }
+        self.index.insert(
+            order.order_id,
+            OrderLoc {
+                side,
+                price: order.price,
+            },
+        );
+        let level = self.levels_mut(side).entry(order.price).or_insert(PriceLevel {
+            total_qty: 0,
+            orders: VecDeque::new(),
+        });
+        level.total_qty += remaining;
+        level.orders.push_back(order);
     }
 
     pub fn cancel(&mut self, user_id: Uuid, order_id: Uuid) -> Option<CancelledOrder> {
